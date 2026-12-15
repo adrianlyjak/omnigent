@@ -2893,6 +2893,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         value: str,
+        *,
+        replaces: str | None = None,
     ) -> Conversation:
         """
         Set the runtime-native session id this conversation wraps.
@@ -2909,18 +2911,23 @@ class ConversationStore(ABC):
         wrappers should observe exactly one runtime-native session
         id per conversation, and a divergent write signals a bug
         worth surfacing loudly rather than silently overwriting.
+        The one exception is a compare-and-swap: when *replaces*
+        names the value currently stored, the store overwrites it
+        (a harness that verified its runtime replaced a lost session).
 
         :param conversation_id: Conversation to update, e.g.
             ``"conv_abc123"``.
         :param value: Runtime-native session id captured by the
             wrapper bridge, e.g. a Claude Code session uuid
             ``"a1b2c3d4-..."``.
+        :param replaces: The id the caller expects is stored now, e.g.
+            the lost session's uuid. ``None`` keeps set-once semantics.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
         :raises ValueError: If
             ``conversation.external_session_id`` is already set
-            to a different value.
+            to a value other than *value* and *replaces*.
         """
         ...
 

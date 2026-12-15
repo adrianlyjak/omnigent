@@ -2821,6 +2821,11 @@ class UpdateSessionRequest(BaseModel):
         writes; the server rejects attempts to overwrite an
         already-set different value with ``invalid_input`` to
         surface programmer errors. ``None`` leaves unchanged.
+    :param replaces_external_session_id: With ``external_session_id``,
+        the id the caller expects is stored now. The server then
+        overwrites that value (compare-and-swap) so a harness can rebind
+        a session whose runtime replaced a lost conversation. A stored
+        value that matches neither id is still rejected.
     :param terminal_launch_args: Per-session native-terminal
         pass-through args, e.g. ``["--dangerously-skip-permissions"]``.
         Updating this field requires session ownership.
@@ -2871,6 +2876,7 @@ class UpdateSessionRequest(BaseModel):
     subagent_routing_override: str | None = None
     share_workspace_files: bool | None = None
     external_session_id: str | None = None
+    replaces_external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     archived: bool | None = None
     delete_worktree: bool = False

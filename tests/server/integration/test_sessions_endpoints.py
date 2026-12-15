@@ -4707,6 +4707,34 @@ async def test_patch_session_external_session_id_rejects_overwrite(
     assert after.json()["external_session_id"] == "sid-1"
 
 
+async def test_patch_session_external_session_id_replaces_named_value(
+    client: httpx.AsyncClient,
+) -> None:
+    """``replaces_external_session_id`` swaps out the stored id it names; a stale
+    swap and one without ``external_session_id`` fail 400 and change nothing."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    url = f"/v1/sessions/{session['id']}"
+    seed = await client.patch(url, json={"external_session_id": "sid-lost"})
+    assert seed.status_code == 200, seed.text
+
+    swapped = await client.patch(
+        url,
+        json={"external_session_id": "sid-new", "replaces_external_session_id": "sid-lost"},
+    )
+    assert swapped.status_code == 200, swapped.text
+    stale = await client.patch(
+        url,
+        json={"external_session_id": "sid-other", "replaces_external_session_id": "sid-lost"},
+    )
+    assert stale.status_code == 400, stale.text
+    bare = await client.patch(url, json={"replaces_external_session_id": "sid-new"})
+    assert bare.status_code == 400, bare.text
+
+    after = await client.get(url)
+    assert after.json()["external_session_id"] == "sid-new"
+
+
 async def test_create_session_returns_null_external_session_id(
     client: httpx.AsyncClient,
 ) -> None:

@@ -6001,6 +6001,25 @@ def test_set_external_session_id_rejects_overwrite_with_different_value(
     assert fetched.external_session_id == "sid-1"
 
 
+def test_set_external_session_id_replaces_the_stored_value_across_restart(
+    conversation_store: SqlAlchemyConversationStore, db_uri: str
+) -> None:
+    """A compare-and-swap naming the stored id rebinds it, and a fresh store on
+    the same database (a server restart) reads the new id. A swap naming any
+    other id is still refused."""
+    conv = conversation_store.create_conversation()
+    conversation_store.set_external_session_id(conv.id, "sid-lost")
+
+    conversation_store.set_external_session_id(conv.id, "sid-new", replaces="sid-lost")
+    with pytest.raises(ValueError, match="already has external_session_id"):
+        conversation_store.set_external_session_id(conv.id, "sid-other", replaces="sid-lost")
+
+    restarted = SqlAlchemyConversationStore(db_uri)
+    fetched = restarted.get_conversation(conv.id)
+    assert fetched is not None
+    assert fetched.external_session_id == "sid-new"
+
+
 def test_set_external_session_id_missing_conversation_raises(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

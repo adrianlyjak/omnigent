@@ -7960,12 +7960,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         value: str,
+        *,
+        replaces: str | None = None,
     ) -> Conversation:
         """
         Persist the runtime-native session id this conversation wraps.
 
         Idempotent on same-value writes; raises ``ValueError`` on
-        attempted overwrite of an existing different value. See
+        attempted overwrite of an existing different value unless
+        *replaces* names that value. See
         :meth:`ConversationStore.set_external_session_id` for the
         full contract.
 
@@ -7973,11 +7976,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"conv_abc123"``.
         :param value: Runtime-native session id, e.g.
             ``"a1b2c3d4-..."``.
+        :param replaces: The id the caller expects is stored now;
+            ``None`` keeps set-once semantics.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
-        :raises ValueError: If the row already has a different
-            ``external_session_id``.
+        :raises ValueError: If the row already has an
+            ``external_session_id`` other than *value* and *replaces*.
         """
         updated_at = now_epoch()
 
@@ -7994,7 +7999,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     f"conversation {conversation_id!r} does not exist",
                 )
             existing = meta.external_session_id
-            if existing is not None and existing != value:
+            if existing is not None and existing not in (value, replaces):
                 raise ValueError(
                     f"conversation {conversation_id!r} already has "
                     f"external_session_id={existing!r}; refusing to "

@@ -4762,6 +4762,11 @@ def register_core_routes(
                 "delete_worktree is only valid with archived=true",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if body.replaces_external_session_id is not None and body.external_session_id is None:
+            raise OmnigentError(
+                "replaces_external_session_id is only valid with external_session_id",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # This PATCH gates at the least level the request actually needs, in
         # three tiers matching the if/elif/else below:
         #
@@ -5990,6 +5995,7 @@ def register_core_routes(
                     conversation_store.set_external_session_id,
                     session_id,
                     body.external_session_id,
+                    replaces=body.replaces_external_session_id,
                 )
             except ConversationNotFoundError as exc:
                 # Race: row vanished between the update above and this

@@ -17510,6 +17510,18 @@
             "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, and `\"max\"`. Provider-specific support is validated when a turn executes. Clear aliases such as `\"default\"` remove the session override. `None` leaves unchanged.",
             "title": "Reasoning Effort"
           },
+          "replaces_external_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `external_session_id`, the id the caller expects is stored now. The server then overwrites that value (compare-and-swap) so a harness can rebind a session whose runtime replaced a lost conversation. A stored value that matches neither id is still rejected.",
+            "title": "Replaces External Session Id"
+          },
           "runner_id": {
             "anyOf": [
               {

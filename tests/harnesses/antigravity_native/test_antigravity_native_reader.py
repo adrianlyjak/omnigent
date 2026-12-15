@@ -3967,7 +3967,8 @@ async def test_discover_records_an_adoption_before_the_port_resolves(
     monkeypatch.setattr(bridge, "write_bridge_state", _write)
     adopted: list[tuple[str, str | None]] = []
 
-    async def _on_adopted(cascade_id: str) -> None:
+    async def _on_adopted(cascade_id: str, replaced: str | None) -> None:
+        assert replaced is None
         persisted = read_bridge_state(bridge_dir)
         adopted.append((cascade_id, persisted.conversation_id if persisted else None))
 
@@ -4086,6 +4087,170 @@ async def test_supervise_reader_recovers_placeholder_and_mirrors(
     assert client.patches == [
         (f"/v1/sessions/{_SESSION_ID}", {"external_session_id": _CASCADE_ID})
     ]
+
+
+def _resumed_bridge_dir(tmp_path: Path) -> Path:
+    """A bridge dir bound to a resumed real id whose conversation db is gone."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "state.json").write_text(
+        json.dumps({"session_id": _SESSION_ID, "conversation_id": _BOUND_CASCADE}),
+        encoding="utf-8",
+    )
+    socket = tmp_path / "tmux.sock"
+    socket.touch()
+    write_tmux_target(bridge_dir, socket_path=socket, tmux_target="main")
+    return bridge_dir
+
+
+def _untyped_body(*cascade_ids: str) -> dict[str, Any]:
+    """A ``GetAllCascadeTrajectories`` body of root cascades nobody typed into yet."""
+    return {
+        "trajectorySummaries": {
+            cascade_id: _summary(last_modified_time="2026-06-23T17:50:32.565300Z")
+            for cascade_id in cascade_ids
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_supervise_reader_adopts_agy_replacement_for_a_missing_resumed_cascade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resumed id no agy port hosts (its db is gone, so agy started a new
+    conversation) is replaced, after the miss threshold, by the one local root
+    cascade; the reader binds it, mirrors it, and swaps the session's
+    external id from the lost one."""
+    bridge_dir = _resumed_bridge_dir(tmp_path)
+    _own_conversation_db(bridge_dir, _CASCADE_ID)
+    probes: list[str] = []
+
+    def _matches(port: int, cascade_id: str) -> bool:
+        probes.append(cascade_id)
+        return port == _PORT and cascade_id == _CASCADE_ID
+
+    monkeypatch.setattr(reader, "_candidate_agy_rpc_ports", lambda: [_PORT])
+    monkeypatch.setattr(reader, "_conversation_matches", _matches)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader, "get_all_cascade_trajectories", lambda _p: _untyped_body(_CASCADE_ID)
+    )
+    monkeypatch.setattr(reader, "_MISSING_CASCADE_MISSES", 3)
+    monkeypatch.setattr(reader, "_PLACEHOLDER_RECOVERY_INTERVAL_S", 0.0)
+    monkeypatch.setattr(
+        reader,
+        "stream_agent_state_updates",
+        _RaisingStream(httpx.ConnectError("stream disabled for poll test")),
+    )
+    text = _load("planner_response_text")
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[text], [text]]))
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.patches: list[tuple[str, dict[str, object] | None]] = []
+
+        async def patch(self, url: str, json: dict[str, object] | None = None) -> httpx.Response:
+            self.patches.append((url, json))
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
+
+    client = _RecordingClient()
+
+    async def _on_pending(_cascade_id: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    await reader.supervise_reader(
+        bridge_dir,
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, client),
+        on_pending_interaction=cast(Any, _on_pending),
+        poll_interval_s=0.0,
+        stop=_stop_after(6),
+    )
+
+    assert probes == [_BOUND_CASCADE] * 3 + [_CASCADE_ID]
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert (state.session_id, state.conversation_id) == (_SESSION_ID, _CASCADE_ID)
+    assert sink.item_types() == ["message"]
+    assert client.patches == [
+        (
+            f"/v1/sessions/{_SESSION_ID}",
+            {"external_session_id": _CASCADE_ID, "replaces_external_session_id": _BOUND_CASCADE},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_discover_backs_off_a_missing_resumed_cascade_with_no_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no replacement cascade yet, discovery keeps scanning but doubles its
+    sleep up to the cap instead of probing every port at the poll interval."""
+    bridge_dir = _resumed_bridge_dir(tmp_path)
+    monkeypatch.setattr(reader, "_candidate_agy_rpc_ports", lambda: [_PORT])
+    monkeypatch.setattr(reader, "_conversation_matches", lambda _port, _cid: False)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    scans: list[int] = []
+
+    def _empty_scan(port: int) -> dict[str, Any]:
+        scans.append(port)
+        return {"trajectorySummaries": {}}
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", _empty_scan)
+    monkeypatch.setattr(reader, "_MISSING_CASCADE_MISSES", 2)
+    monkeypatch.setattr(reader, "_PLACEHOLDER_RECOVERY_INTERVAL_S", 0.0)
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(reader, "_sleep", _record_sleep)
+
+    result = await reader._discover(bridge_dir, poll_interval_s=0.25, stop=_stop_after(9))
+
+    assert result is None
+    assert sleeps == [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 10.0, 10.0]
+    assert len(scans) == 8
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _BOUND_CASCADE
+
+
+@pytest.mark.parametrize(
+    ("bound_db_present", "live_cascades"),
+    [
+        pytest.param(True, (_CASCADE_ID,), id="resumed-db-still-present"),
+        pytest.param(False, (_CASCADE_ID, _OTHER_CASCADE), id="two-local-cascades"),
+        pytest.param(False, (), id="no-local-cascade"),
+    ],
+)
+def test_missing_cascade_recovery_refuses_ambiguous_replacements(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bound_db_present: bool,
+    live_cascades: tuple[str, ...],
+) -> None:
+    """Recovery adopts only when the resumed db is gone and exactly one local root
+    cascade exists; otherwise bridge state keeps the resumed id."""
+    bridge_dir = _resumed_bridge_dir(tmp_path)
+    if bound_db_present:
+        _own_conversation_db(bridge_dir, _BOUND_CASCADE)
+    for cascade_id in live_cascades:
+        _own_conversation_db(bridge_dir, cascade_id)
+    monkeypatch.setattr(reader, "resolve_cold_start_agy_rpc_port", lambda _s, _t, **_kwargs: _PORT)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _p: _untyped_body(_CASCADE_ID, _OTHER_CASCADE),
+    )
+
+    assert reader._recover_missing_cascade(bridge_dir, _BOUND_CASCADE) is None
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.conversation_id == _BOUND_CASCADE
 
 
 @pytest.mark.asyncio

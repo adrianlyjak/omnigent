@@ -40,7 +40,10 @@ Discovery mirrors the forwarder's discipline — *poll until ready, never guess*
    deadline and the placeholder is all there is, the loop also runs the
    placeholder-recovery scan (:func:`_recover_placeholder_cascade`) that adopts
    the TUI-minted cascade a typed turn creates, so discovery cannot deadlock on
-   a placeholder nothing else will ever replace.
+   a placeholder nothing else will ever replace. A resumed real id whose
+   conversation db is gone (agy then ignores ``--conversation`` and starts a new
+   conversation) gets the same treatment: after repeated misses the loop backs
+   off and runs :func:`_recover_missing_cascade` to adopt agy's replacement.
 2. **RPC port.** The reader enumerates candidate agy connect-RPC ports
    (:func:`_candidate_agy_rpc_ports`) and binds the one that confirms it hosts the
    cascade id (:func:`_conversation_matches`). It keeps polling until a port
@@ -154,6 +157,17 @@ _DEFAULT_ROTATION_INTERVAL_S = 3.0
 # launcher placeholder. Coarse like the rotation interval: each scan does a
 # pane-scoped port resolve plus a ``GetAllCascadeTrajectories`` fetch.
 _PLACEHOLDER_RECOVERY_INTERVAL_S = 3.0
+
+# Consecutive discovery rounds in which no agy port confirms a real (resumed)
+# cascade id before discovery treats it as missing: it then scans for agy's
+# replacement cascade and backs off. ~5 s at the default poll, past agy's boot.
+_MISSING_CASCADE_MISSES = 20
+
+# Backoff while a real cascade id stays unconfirmed past
+# :data:`_MISSING_CASCADE_MISSES`: doubles from the base, capped at the max. Each
+# round probes every agy port, which pinned a CPU and flooded agy's logs at 4/s.
+_MISSING_CASCADE_BACKOFF_BASE_S = 0.5
+_MISSING_CASCADE_BACKOFF_MAX_S = 10.0
 
 # Backoff between connect-stream re-entries in :func:`_stream_loop`. In steady
 # state the re-opened stream blocks awaiting frames, so this delay is paid only
@@ -866,6 +880,132 @@ class _RecoveryScanLog:
     foreign_misses: dict[str, int] = field(default_factory=dict)
 
 
+def _scan_pane_cascades(
+    bridge_dir: Path, log: _RecoveryScanLog
+) -> tuple[int, dict[str, object]] | None:
+    """
+    List the cascades of this session's own agy, found through its tmux pane.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param log: Throttling state for the pane-scoped port resolver.
+    :returns: ``(port, trajectorySummaries)``, or ``None`` when there is no local
+        pane, the pane's agy has no port yet, or the listing failed.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return None
+    socket_path = Path(info["socket_path"])
+    if not socket_path.exists():
+        # A socket that is not on this host cannot scope the scan (and its pane
+        # cannot have delivered a web turn from here); skip this round.
+        return None
+    port = resolve_cold_start_agy_rpc_port(socket_path, info["tmux_target"], log=log.port_log)
+    if port is None:
+        return None
+    try:
+        body = get_all_cascade_trajectories(port)
+    except (httpx.HTTPError, ValueError) as exc:
+        _logger.debug(
+            "agy cascade recovery: GetAllCascadeTrajectories failed; retrying "
+            "next round: port=%s error=%r",
+            port,
+            exc,
+        )
+        return None
+    summaries = body.get("trajectorySummaries")
+    if not isinstance(summaries, dict):
+        return None
+    return port, summaries
+
+
+def _recover_missing_cascade(
+    bridge_dir: Path, missing_cascade_id: str, *, scan_log: _RecoveryScanLog | None = None
+) -> str | None:
+    """
+    Adopt agy's replacement cascade when a resumed conversation's db is gone.
+
+    agy launched with ``--conversation <id>`` whose db no longer exists ignores the
+    flag and starts a new conversation, so no port ever confirms the bound id.
+    Adoption requires the bound id's db to be absent from this session's Gemini
+    dir, the pane-scoped agy port, and exactly one other root cascade whose db is
+    in this session's Gemini dir. Bridge state is rewritten only if it still names
+    the bound id.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param missing_cascade_id: The real cascade id bridge state binds that no
+        agy port confirms, e.g. a resumed conversation's uuid.
+    :param scan_log: Throttling state shared by one discovery run.
+    :returns: The adopted cascade id (persisted), or ``None`` this round.
+    """
+    log = scan_log if scan_log is not None else _RecoveryScanLog()
+    state = read_bridge_state(bridge_dir)
+    if state is None or state.conversation_id != missing_cascade_id:
+        return None
+    if agy_conversation_db(bridge_dir, missing_cascade_id).is_file():
+        # agy can still load this conversation; it is slow, not replaced.
+        return None
+    scanned = _scan_pane_cascades(bridge_dir, log)
+    if scanned is None:
+        return None
+    port, summaries = scanned
+    live = sorted(
+        cascade_id
+        for cascade_id, summary in summaries.items()
+        if cascade_id != missing_cascade_id
+        and isinstance(summary, dict)
+        and _is_cascade_uuid(cascade_id)
+        and _is_root_cascade(cascade_id, summary)
+        and agy_conversation_db(bridge_dir, cascade_id).is_file()
+    )
+    if len(live) != 1:
+        _logger.debug(
+            "agy missing-cascade recovery: need exactly one local root cascade on "
+            "port %s to replace %s, found %s; retrying next round",
+            port,
+            missing_cascade_id,
+            live,
+        )
+        return None
+    cascade_id = live[0]
+    try:
+        adopted = update_conversation_id(bridge_dir, cascade_id, expected_state=state)
+    except OSError as exc:
+        _logger.warning(
+            "agy missing-cascade recovery: could not persist cascade %s; retrying next "
+            "round: bridge_dir=%s error=%r",
+            cascade_id,
+            bridge_dir,
+            exc,
+        )
+        return None
+    if not adopted:
+        return None
+    _logger.warning(
+        "agy reader adopted replacement cascade %s: the resumed conversation %s has "
+        "no local db, so agy started a new one: bridge_dir=%s",
+        cascade_id,
+        missing_cascade_id,
+        bridge_dir,
+    )
+    return cascade_id
+
+
+def _missing_cascade_delay_s(poll_interval_s: float, misses: int) -> float:
+    """
+    Return the sleep before the next discovery round after ``misses`` failed rounds.
+
+    :param poll_interval_s: The normal discovery poll interval.
+    :param misses: Consecutive rounds in which no port confirmed the bound id.
+    :returns: ``poll_interval_s`` below :data:`_MISSING_CASCADE_MISSES`, then a
+        doubling delay capped at :data:`_MISSING_CASCADE_BACKOFF_MAX_S`.
+    """
+    over = misses - _MISSING_CASCADE_MISSES
+    if over < 0:
+        return poll_interval_s
+    base = max(poll_interval_s, _MISSING_CASCADE_BACKOFF_BASE_S)
+    return min(base * 2 ** min(over, 16), _MISSING_CASCADE_BACKOFF_MAX_S)
+
+
 def _recover_placeholder_cascade(
     bridge_dir: Path, *, scan_log: _RecoveryScanLog | None = None
 ) -> str | None:
@@ -889,30 +1029,10 @@ def _recover_placeholder_cascade(
     state = read_bridge_state(bridge_dir)
     if state is None or not is_placeholder_conversation_id(state.conversation_id):
         return None
-    info = read_tmux_info(bridge_dir)
-    if info is None:
+    scanned = _scan_pane_cascades(bridge_dir, log)
+    if scanned is None:
         return None
-    socket_path = Path(info["socket_path"])
-    if not socket_path.exists():
-        # A socket that is not on this host cannot scope the scan (and its pane
-        # cannot have delivered a web turn from here); skip this round.
-        return None
-    port = resolve_cold_start_agy_rpc_port(socket_path, info["tmux_target"], log=log.port_log)
-    if port is None:
-        return None
-    try:
-        body = get_all_cascade_trajectories(port)
-    except (httpx.HTTPError, ValueError) as exc:
-        _logger.debug(
-            "agy placeholder recovery: GetAllCascadeTrajectories failed; retrying "
-            "next round: port=%s error=%r",
-            port,
-            exc,
-        )
-        return None
-    summaries = body.get("trajectorySummaries")
-    if not isinstance(summaries, dict):
-        return None
+    port, summaries = scanned
     cascade_id = _typed_root_cascade(summaries)
     if cascade_id is None:
         return None
@@ -960,7 +1080,7 @@ async def _discover(
     *,
     poll_interval_s: float,
     stop: StopPredicate,
-    on_adopted: Callable[[str], Awaitable[None]] | None = None,
+    on_adopted: Callable[[str, str | None], Awaitable[None]] | None = None,
 ) -> tuple[str, int] | None:
     """
     Resolve ``(cascade_id, port)``, polling until ready or asked to stop.
@@ -975,6 +1095,11 @@ async def _discover(
     :data:`_PLACEHOLDER_RECOVERY_INTERVAL_S` and awaits ``on_adopted`` as soon as
     an adoption is persisted, before the port resolves.
 
+    A real id that no port confirms for :data:`_MISSING_CASCADE_MISSES` rounds is
+    treated as missing: rounds back off (:func:`_missing_cascade_delay_s`) and the
+    loop runs :func:`_recover_missing_cascade` on the same interval, awaiting
+    ``on_adopted`` with the adopted id and the id it replaced.
+
     Readiness is checked BEFORE ``stop`` each round, so a discovery that resolves
     immediately consumes none of the caller's poll budget — ``stop`` is a
     "give up while still waiting" valve (the runner owns restart), not a cost the
@@ -984,23 +1109,39 @@ async def _discover(
     :param poll_interval_s: Seconds to wait between discovery polls.
     :param stop: Predicate consulted only when a round did NOT resolve; when it
         returns ``True`` the discovery loop gives up (the runner owns restart).
-    :param on_adopted: Awaited once with the cascade id the recovery scan adopted;
-        the caller records it as the session's external id, since no
-        rotation-based first adoption will run for it.
+    :param on_adopted: Awaited with ``(adopted_id, replaced_id)`` once a recovery
+        scan adopts a cascade; ``replaced_id`` is the missing real id it replaced,
+        or ``None`` for a placeholder. The caller records the adopted id as the
+        session's external id, since no rotation-based adoption will run for it.
     :returns: ``(cascade_id, port)`` once both resolve, or ``None`` if ``stop``
         fired before discovery completed.
     """
     scan_log = _RecoveryScanLog()
     next_recovery_at = 0.0
+    missed_cascade_id: str | None = None
+    misses = 0
     while True:
         cascade_id = await asyncio.to_thread(_resolve_cascade_id, bridge_dir)
-        if cascade_id is None and time.monotonic() >= next_recovery_at:
+        if cascade_id != missed_cascade_id:
+            missed_cascade_id, misses = cascade_id, 0
+        recovery_due = time.monotonic() >= next_recovery_at
+        if cascade_id is None and recovery_due:
             next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
             cascade_id = await asyncio.to_thread(
                 _recover_placeholder_cascade, bridge_dir, scan_log=scan_log
             )
             if cascade_id is not None and on_adopted is not None:
-                await on_adopted(cascade_id)
+                await on_adopted(cascade_id, None)
+        elif cascade_id is not None and misses >= _MISSING_CASCADE_MISSES and recovery_due:
+            next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
+            adopted = await asyncio.to_thread(
+                _recover_missing_cascade, bridge_dir, cascade_id, scan_log=scan_log
+            )
+            if adopted is not None:
+                if on_adopted is not None:
+                    await on_adopted(adopted, cascade_id)
+                cascade_id = missed_cascade_id = adopted
+                misses = 0
         if cascade_id is not None:
             port = await asyncio.to_thread(_resolve_rpc_port, cascade_id)
             if port is not None:
@@ -1011,9 +1152,18 @@ async def _discover(
                     port,
                 )
                 return cascade_id, port
+            misses += 1
+            if misses == _MISSING_CASCADE_MISSES:
+                _logger.warning(
+                    "agy RPC reader: no agy port hosts cascade %s after %d probes; backing "
+                    "off and scanning for a replacement cascade: bridge_dir=%s",
+                    cascade_id,
+                    misses,
+                    bridge_dir,
+                )
         if stop():
             return None
-        await _sleep(poll_interval_s)
+        await _sleep(_missing_cascade_delay_s(poll_interval_s, misses))
 
 
 async def _watch_for_rotation(
@@ -1200,10 +1350,13 @@ async def supervise_reader(
     """
     should_stop: StopPredicate = stop if stop is not None else (lambda: False)
 
-    async def _record_adopted(adopted_cascade_id: str) -> None:
-        # Placeholder recovery binds the TUI-minted conversation directly, so no
-        # rotation-based first adoption will record it for --resume.
-        await _record_external_session_id(client, session_id, adopted_cascade_id)
+    async def _record_adopted(adopted_cascade_id: str, replaced_cascade_id: str | None) -> None:
+        # Recovery binds the TUI-minted conversation directly, so no
+        # rotation-based first adoption will record it for --resume. A replaced
+        # missing id is swapped out so a restart stops resuming the lost one.
+        await _record_external_session_id(
+            client, session_id, adopted_cascade_id, replaces=replaced_cascade_id
+        )
 
     discovered = await _discover(
         bridge_dir, poll_interval_s=poll_interval_s, stop=should_stop, on_adopted=_record_adopted
@@ -3244,7 +3397,11 @@ def _adopt_cascade_in_place(bridge_dir: Path, session_id: str, new_cascade_id: s
 
 
 async def _record_external_session_id(
-    client: httpx.AsyncClient, session_id: str, cascade_id: str
+    client: httpx.AsyncClient,
+    session_id: str,
+    cascade_id: str,
+    *,
+    replaces: str | None = None,
 ) -> None:
     """
     Best-effort record the agy cascade id as the session's ``external_session_id``.
@@ -3259,16 +3416,22 @@ async def _record_external_session_id(
     ``--conversation <phantom>`` and loaded an EMPTY conversation, silently losing
     the entire chat. ``external_session_id`` is set-once in the store; an overwrite
     attempt (e.g. a second adoption) returns 400 and is logged, not raised — the
-    chat mirror does not depend on it.
+    chat mirror does not depend on it. With ``replaces`` the PATCH is a
+    compare-and-swap that overwrites that stored id (a lost resumed conversation
+    agy replaced); a server that predates the field rejects it, also logged.
 
     :param client: The reader's Omnigent HTTP client.
     :param session_id: Omnigent conversation id to record onto.
     :param cascade_id: agy's adopted (TUI-minted) cascade/conversation id.
+    :param replaces: The stored id this adoption replaced, or ``None``.
     """
+    payload = {"external_session_id": cascade_id}
+    if replaces is not None:
+        payload["replaces_external_session_id"] = replaces
     try:
         resp = await client.patch(
             f"/v1/sessions/{url_component(session_id)}",
-            json={"external_session_id": cascade_id},
+            json=payload,
         )
     except httpx.HTTPError:
         _logger.warning(
