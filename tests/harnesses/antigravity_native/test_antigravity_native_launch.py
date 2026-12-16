@@ -167,7 +167,7 @@ class TestBuildAgyLaunch:
         paths = []
         for _ in range(2):
             argv, _ = build_agy_launch(
-                conversation_id=None, model=None, resume=False, log_dir=tmp_path
+                conversation_id=None, model=None, resume=False, bridge_dir=tmp_path
             )
             path = Path(
                 next(arg.partition("=")[2] for arg in argv if arg.startswith("--log-file="))
@@ -241,6 +241,21 @@ class TestBuildAgyLaunch:
     # ------------------------------------------------------------------
     # Resume path (resume=True)
     # ------------------------------------------------------------------
+
+    def test_resume_requires_its_saved_history(self, fake_agy: str, tmp_path: Path) -> None:
+        from omnigent.harnesses.antigravity_native.bridge import agy_conversation_db
+
+        db = agy_conversation_db(tmp_path, "saved-conversation")
+        with pytest.raises(RuntimeError, match="Recover its history before resuming"):
+            build_agy_launch(
+                conversation_id="saved-conversation", model=None, resume=True, bridge_dir=tmp_path
+            )
+        db.parent.mkdir(parents=True)
+        db.touch()
+        argv, _ = build_agy_launch(
+            conversation_id="saved-conversation", model=None, resume=True, bridge_dir=tmp_path
+        )
+        assert argv[argv.index("--conversation") + 1] == "saved-conversation"
 
     def test_resume_argv_has_conversation_flag(self, fake_agy: str) -> None:
         """Resume session includes --conversation <id> in argv."""

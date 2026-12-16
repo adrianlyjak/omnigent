@@ -87,16 +87,23 @@ def _write_launch_log(
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize("socket_attribution", [False, True])
+@pytest.mark.parametrize(
+    "preamble", ["", "I1216 08:00:00.000000 67 resolver.go:42] resolving host\n"]
+)
 def test_authenticated_discovery_uses_each_owner_protocol(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     authenticated_agy: dict[int, Mock],
     scheme: str,
     socket_attribution: bool,
+    preamble: str,
 ) -> None:
     protocols = {52548: scheme, 52550: "https"}
     for pid, port in [(101, 52548), (102, 52550)]:
-        _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], protocols[port])
+        path = _write_launch_log(
+            tmp_path / str(pid), pid, port, authenticated_agy[pid], protocols[port]
+        )
+        path.write_text(preamble + path.read_text())
     if not socket_attribution:
         monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [52548, 52549, 52550])
@@ -126,7 +133,10 @@ def test_authenticated_discovery_uses_each_owner_protocol(
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
-@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
+@pytest.mark.parametrize(
+    "invalid",
+    ["wrong-pid", "foreign-startup", "missing-startup", "stale", "dead", "shared", "symlink"],
+)
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -139,6 +149,14 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     if invalid == "wrong-pid":
         path.write_text(path.read_text().replace("pid 101", "pid 999"))
+    elif invalid == "foreign-startup":
+        path.write_text(
+            "I0916 21:44:59.897510 67 server.go:1568] "
+            "Starting language server process with pid 999\n"
+            + path.read_text()
+        )
+    elif invalid == "missing-startup":
+        path.write_text(path.read_text().split("\n", 1)[1])
     elif invalid == "stale":
         process.create_time = lambda: path.stat().st_mtime + 1
     elif invalid == "dead":
