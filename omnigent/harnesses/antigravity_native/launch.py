@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harnesses.antigravity_native.bridge import agy_conversation_db
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
 
 _logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ def build_agy_launch(
     permission_mode: str | None = None,
     headless: bool = False,
     extra_args: tuple[str, ...] = (),
-    log_dir: Path | None = None,
+    bridge_dir: Path | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build the argv and environment overrides for an agy launch.
 
@@ -250,7 +251,8 @@ def build_agy_launch(
         answer. See :func:`should_skip_permissions`.
     :param extra_args: Additional raw CLI args appended after all generated
         flags, e.g. ``("--print-timeout", "30")``.
-    :param log_dir: Private directory for this launch's RPC discovery log.
+    :param bridge_dir: Private bridge directory containing the conversation
+        store and this launch's RPC discovery log. Resumes require the saved database.
     :returns: A ``(argv, env_overrides)`` tuple where *argv* is the full
         command list starting with the agy binary path and *env_overrides*
         is a dict of env variables to layer on top of the process
@@ -258,18 +260,26 @@ def build_agy_launch(
     :raises ValueError: When ``resume=True`` but *conversation_id* is ``None``
         or empty (agy needs a real id to resume).
     :raises OmnigentError: When saved credentials need repair through setup.
-    :raises RuntimeError: When the agy executable cannot be found.
+    :raises RuntimeError: When the agy executable or requested saved conversation is missing.
     """
     launch = resolve_native_antigravity_launch(model=model)
     model = launch.model
     argv: list[str] = [agy_binary_path()]
     if not any(arg == "--csrf_token" or arg.startswith("--csrf_token=") for arg in extra_args):
         argv.append(f"--csrf_token={secrets.token_urlsafe(32)}")
-    if log_dir is not None:
-        argv.append(f"--log-file={log_dir / f'agy-{secrets.token_hex(16)}.log'}")
+    if bridge_dir is not None:
+        argv.append(f"--log-file={bridge_dir / f'agy-{secrets.token_hex(16)}.log'}")
     if resume:
         if not conversation_id:
             raise ValueError("Resuming an agy conversation requires a conversation id.")
+        if (
+            bridge_dir is not None
+            and not agy_conversation_db(bridge_dir, conversation_id).is_file()
+        ):
+            raise RuntimeError(
+                f"Saved Antigravity conversation {conversation_id!r} is missing from "
+                f"{bridge_dir}. Recover its history before resuming this session."
+            )
         argv.extend(["--conversation", conversation_id])
     if model is not None:
         argv.extend(["--model", model])
