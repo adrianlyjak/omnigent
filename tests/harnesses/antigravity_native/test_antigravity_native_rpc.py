@@ -70,14 +70,17 @@ def test_csrf_token_is_scoped_to_live_port_owner(authenticated_agy: dict[int, Mo
     assert rpc._csrf_token_for_port(52548) is None
 
 
-def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Path:
+def _write_launch_log(
+    directory: Path, pid: int, port: int, process: Mock, scheme: str = "https"
+) -> Path:
     directory.mkdir(mode=0o700)
+    protocol = "HTTPS (gRPC)" if scheme == "https" else "HTTP"
     path = directory / "agy.log"
     path.write_text(
         "I0916 21:44:59.897510 67 server.go:1568] "
         f"Starting language server process with pid {pid}\n"
         "I0916 21:44:59.899314 67 server.go:629] "
-        f"Language server listening on random port at {port} for HTTPS (gRPC)\n"
+        f"Language server listening on random port at {port} for {protocol}\n"
     )
     args = process.cmdline()
     process.cmdline = lambda: [*args, f"--log-file={path}"]
@@ -85,17 +88,26 @@ def _write_launch_log(directory: Path, pid: int, port: int, process: Mock) -> Pa
     return path
 
 
-def test_authenticated_discovery_without_socket_attribution(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+@pytest.mark.parametrize("scheme", ["http", "https"])
+@pytest.mark.parametrize("socket_attribution", [False, True])
+def test_authenticated_discovery_uses_each_owner_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    scheme: str,
+    socket_attribution: bool,
 ) -> None:
+    protocols = {52548: scheme, 52550: "https"}
     for pid, port in [(101, 52548), (102, 52550)]:
-        _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid])
-    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+        _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], protocols[port])
+    if not socket_attribution:
+        monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     monkeypatch.setattr(rpc, "_list_loopback_listen_ports", lambda: [52548, 52549, 52550])
     seen: list[tuple[int, str | None]] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         port = request.url.port
+        assert request.url.scheme == protocols[port]
         token = request.headers.get("x-codeium-csrf-token")
         seen.append((port, token))
         if token != {52548: "first", 52550: "second"}.get(port) or token is None:
@@ -116,15 +128,17 @@ def test_authenticated_discovery_without_socket_attribution(
     assert set(seen) == {(52548, "first"), (52550, "second")}
 
 
+@pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink"])
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     authenticated_agy: dict[int, Mock],
     invalid: str,
+    scheme: str,
 ) -> None:
     process = authenticated_agy[101]
-    path = _write_launch_log(tmp_path / "private", 101, 52548, process)
+    path = _write_launch_log(tmp_path / "private", 101, 52548, process, scheme)
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     if invalid == "wrong-pid":
         path.write_text(path.read_text().replace("pid 101", "pid 999"))
@@ -138,7 +152,35 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
         target = path.with_suffix(".target")
         path.rename(target)
         path.symlink_to(target)
-    assert rpc._csrf_token_for_port(52548) is None
+    url, headers = rpc._rpc_request(52548, "Heartbeat")
+    assert url.startswith("https://")
+    assert "x-codeium-csrf-token" not in headers
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+async def test_authenticated_stream_uses_live_owner_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authenticated_agy: dict[int, Mock],
+    scheme: str,
+) -> None:
+    _write_launch_log(tmp_path / "private", 101, 52548, authenticated_agy[101], scheme)
+    seen = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.url.scheme == scheme
+        assert request.headers["x-codeium-csrf-token"] == "first"
+        assert request.headers["content-type"] == "application/connect+json"
+        return httpx.Response(200, content=_data_frame({"conversationId": _CONVERSATION_ID}))
+
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", httpx.MockTransport(respond))
+    assert await _collect(52548, _CONVERSATION_ID) == [{"conversationId": _CONVERSATION_ID}]
+    assert len(seen) == 1
+    authenticated_agy[101].is_running = lambda: False
+    url, headers = rpc._rpc_request(52548, "Heartbeat")
+    assert url.startswith("https://")
+    assert "x-codeium-csrf-token" not in headers
 
 
 def test_launch_log_uses_process_namespace_pid(

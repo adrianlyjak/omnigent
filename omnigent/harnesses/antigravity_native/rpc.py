@@ -202,11 +202,18 @@ def _rpc_url(port: int, method: str) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :returns: Loopback URL using the live owner's advertised protocol, or HTTPS.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    scheme = "https"
+    with _RPC_PORT_OWNERS_LOCK:
+        owner = _RPC_PORT_OWNERS.get(port)
+    if owner is not None and owner.is_running():
+        endpoint = _logged_rpc_endpoint(owner.pid)
+        if endpoint is not None and endpoint[0] == port:
+            scheme = endpoint[1]
+    return f"{scheme}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -231,42 +238,48 @@ def _namespace_pid(pid: int) -> int:
     return pid
 
 
-def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the HTTPS bind announcement from this process's private launch log."""
+def _logged_rpc_endpoint(pid: int) -> tuple[int, str] | None:
+    """Read the HTTP or HTTPS bind announcement from this process's private launch log."""
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
         if not args or Path(args[0]).name != "agy":
-            return []
+            return None
         filename = _flag_value(args, "--log-file")
         if not filename:
-            return []
+            return None
         path = Path(filename)
         parent = path.parent.stat()
         if not path.is_absolute() or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
-            return []
+            return None
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as log:
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_mtime < process.create_time():
-                return []
+                return None
             lines = log.read(4096).splitlines()
         prefix = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
         if not lines or not re.fullmatch(
             prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
         ):
-            return []
+            return None
         for line in lines[1:]:
             match = re.fullmatch(
-                prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
+                prefix
+                + r"Language server listening on random port at (\d+) for (HTTP|HTTPS \(gRPC\))",
                 line,
             )
             if match and process.is_running():
                 port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+                return (port, match[2].split()[0].lower()) if 0 < port < 65536 else None
     except (OSError, psutil.Error):
         pass
-    return []
+    return None
+
+
+def _logged_rpc_ports(pid: int) -> list[int]:
+    endpoint = _logged_rpc_endpoint(pid)
+    return [endpoint[0]] if endpoint is not None else []
 
 
 def _pid_rpc_ports(pid: int) -> list[int]:
@@ -336,6 +349,16 @@ def _rpc_headers(port: int, content_type: str = "application/json") -> dict[str,
     if token:
         headers["x-codeium-csrf-token"] = token
     return headers
+
+
+def _rpc_request(
+    port: int, method: str, content_type: str = "application/json"
+) -> tuple[str, dict[str, str]]:
+    # Bind credentials to the live port owner before reading its advertised protocol.
+    headers = _rpc_headers(port, content_type)
+    url = _rpc_url(port, method)
+    _assert_loopback_url(url)
+    return url, headers
 
 
 # httpx transport seam. ``None`` (production) lets httpx use its real loopback
@@ -555,21 +578,19 @@ def _heartbeat_ok(port: int) -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
-    "not it".
+    Uses the live process's advertised HTTP or HTTPS protocol. Older builds
+    have a separate plain-HTTP port that does not serve this RPC. Any transport
+    error or non-200 response counts as "not it".
 
     :param port: Candidate loopback port, e.g. ``52548``.
     :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
     """
-    url = _rpc_url(port, _METHOD_HEARTBEAT)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_HEARTBEAT)
     try:
         with _sync_client(_PROBE_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers=_rpc_headers(port),
+                headers=headers,
                 content=b"{}",
             )
     except httpx.HTTPError:
@@ -601,13 +622,12 @@ def _conversation_matches(port: int, conversation_id: str) -> bool:
     :returns: ``True`` only when the server confirms it hosts ``conversation_id``
         (200 + ``metadata.rootConversationId == conversation_id``).
     """
-    url = _rpc_url(port, _METHOD_GET_CONVERSATION_METADATA)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_GET_CONVERSATION_METADATA)
     try:
         with _sync_client(_PROBE_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers=_rpc_headers(port),
+                headers=headers,
                 content=json.dumps({"conversationId": conversation_id}).encode("utf-8"),
             )
     except httpx.HTTPError:
@@ -645,12 +665,11 @@ def get_trajectory_steps(port: int, cascade_id: str) -> list[dict[str, object]]:
     :raises ValueError: When the 2xx response body is not valid JSON (body is
         decoded; the Task 6 driver catches broadly).
     """
-    url = _rpc_url(port, _METHOD_GET_CASCADE_TRAJECTORY_STEPS)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_GET_CASCADE_TRAJECTORY_STEPS)
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers=_rpc_headers(port),
+            headers=headers,
             content=json.dumps({"cascadeId": cascade_id}).encode("utf-8"),
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -675,13 +694,12 @@ def cancel_cascade_steps(port: int, cascade_id: str) -> bool:
     :returns: ``True`` when the server accepted the cancel (HTTP < 400),
         ``False`` on any error or rejection.
     """
-    url = _rpc_url(port, _METHOD_CANCEL_CASCADE_STEPS)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_CANCEL_CASCADE_STEPS)
     try:
         with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers=_rpc_headers(port),
+                headers=headers,
                 content=json.dumps({"cascadeId": cascade_id}).encode("utf-8"),
             )
     except Exception:  # deliberate fail-open: ssl.SSLError etc. outside httpx hierarchy
@@ -722,13 +740,12 @@ def _post_rpc_raising(port: int, method: str, body: dict[str, object]) -> None:
     :raises AntigravityRpcError: On a transport error (wrapped) or any HTTP
         status >= 400 (message is the raw response body text).
     """
-    url = _rpc_url(port, method)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, method)
     try:
         with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
             response = client.post(
                 url,
-                headers=_rpc_headers(port),
+                headers=headers,
                 content=json.dumps(body).encode("utf-8"),
             )
     except httpx.HTTPError as e:
@@ -922,12 +939,11 @@ def get_available_models(port: int) -> dict[str, object]:
     :raises ValueError: When the 2xx response body is not valid JSON (body is
         decoded; the caller catches broadly).
     """
-    url = _rpc_url(port, _METHOD_GET_AVAILABLE_MODELS)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_GET_AVAILABLE_MODELS)
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers=_rpc_headers(port),
+            headers=headers,
             content=b"{}",
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -995,12 +1011,11 @@ def get_all_cascade_trajectories(port: int) -> dict[str, object]:
     :raises ValueError: When the 2xx response body is not valid JSON (body is
         decoded; the caller catches broadly).
     """
-    url = _rpc_url(port, _METHOD_GET_ALL_CASCADE_TRAJECTORIES)
-    _assert_loopback_url(url)
+    url, headers = _rpc_request(port, _METHOD_GET_ALL_CASCADE_TRAJECTORIES)
     with _sync_client(_RPC_CALL_TIMEOUT_S) as client:
         response = client.post(
             url,
-            headers=_rpc_headers(port),
+            headers=headers,
             content=b"{}",
         )
     # Raises httpx.HTTPStatusError (subclass of httpx.HTTPError) on non-2xx so
@@ -1115,10 +1130,10 @@ async def stream_agent_state_updates(
         T-D reader's poll-fallback. Transport errors propagate as
         ``httpx.HTTPError`` from the underlying stream (also poll-fallback).
     """
-    url = _rpc_url(port, _METHOD_STREAM_AGENT_STATE_UPDATES)
-    _assert_loopback_url(url)
+    url, headers = await asyncio.to_thread(
+        _rpc_request, port, _METHOD_STREAM_AGENT_STATE_UPDATES, "application/connect+json"
+    )
     body = _encode_connect_envelope({"conversationId": conversation_id})
-    headers = await asyncio.to_thread(_rpc_headers, port, "application/connect+json")
     async with (
         _async_client(_STREAM_TIMEOUT) as client,
         client.stream(
@@ -1258,13 +1273,11 @@ def _list_agy_pids_from_proc() -> list[int]:
 
 def discover_language_server_port(pid: int) -> int | None:
     """
-    Resolve the connect-RPC (TLS) port for a known agy pid.
+    Resolve the connect-RPC port for a known agy pid.
 
     Uses the pid's loopback sockets or private launch log and returns the first
-    (lowest) one that answers ``Heartbeat`` with HTTP 200 — agy's lower port is
-    the TLS connect-RPC surface and the higher one is plain HTTP that fails the
-    probe. Probing lowest-first means the connect-RPC port is found without
-    assuming the two ports are exactly adjacent.
+    one that answers ``Heartbeat`` with HTTP 200. The launch log identifies the
+    transport for both HTTP-only builds and older HTTPS builds.
 
     :param pid: agy process id, e.g. ``72753``.
     :returns: The validated connect-RPC port, or ``None`` when the process has
