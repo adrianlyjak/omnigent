@@ -7797,11 +7797,6 @@ async def _auto_create_antigravity_terminal(
     # claude/codex auto-create teardown ordering).
     await _cancel_auto_forwarder_task(session_id)
     bridge_dir = prepare_bridge_dir(bridge_id)
-    # Clear stale turn/conversation state so the reader binds this run's real agy
-    # conversation id (the cold-start mints it below) instead of a prior run's.
-    clear_bridge_state(bridge_dir)
-    # Before the terminal starts: its watcher may see agy's trust menu during cold start.
-    mint_agy_launch_id(bridge_dir)
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
@@ -7821,9 +7816,13 @@ async def _auto_create_antigravity_terminal(
         permission_mode=None,
         headless=False,
         extra_args=terminal_launch_args,
-        log_dir=bridge_dir,
+        bridge_dir=bridge_dir,
         check_exposure=False,
     )
+    # Preserve the old binding if launch validation fails.
+    clear_bridge_state(bridge_dir)
+    # Before the terminal starts: its watcher may see agy's trust menu during cold start.
+    mint_agy_launch_id(bridge_dir)
 
     # Wire the Omnigent MCP relay so the wrapped agy gets the sys_* tools
     # (spawn sub-agent sessions, drive Omnigent terminals, list agents/models,

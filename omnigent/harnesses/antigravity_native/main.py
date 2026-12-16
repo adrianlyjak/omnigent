@@ -1165,11 +1165,6 @@ async def _launch_and_record(
     # the existing bridge state in place.
     check_argv_token_exposure()
     bridge_dir = prepare_bridge_dir(bridge_id)
-    # Clear stale turn/conversation state so a fresh launch rediscovers this run's
-    # real agy conversation id instead of binding to the previous run's.
-    await asyncio.to_thread(clear_bridge_state, bridge_dir)
-    # Before the terminal starts, so its watcher can tie a trust menu to this launch.
-    await asyncio.to_thread(mint_agy_launch_id, bridge_dir)
     # agy's first-run onboarding wizard has no TTY to answer it on a headless /
     # detached launch, so its completion marker is pre-accepted below by
     # ``seed_isolated_agy_home`` — in the isolated dir agy actually reads under
@@ -1183,9 +1178,13 @@ async def _launch_and_record(
         permission_mode=permission_mode,
         headless=headless,
         extra_args=antigravity_args,
-        log_dir=bridge_dir,
+        bridge_dir=bridge_dir,
         check_exposure=False,
     )
+    # Preserve the old binding if launch validation fails.
+    await asyncio.to_thread(clear_bridge_state, bridge_dir)
+    # Before the terminal starts, so its watcher can tie a trust menu to this launch.
+    await asyncio.to_thread(mint_agy_launch_id, bridge_dir)
     # Scope agy to a per-session isolated Gemini dir, exactly as the runner-owned
     # launch does. agy has no --mcp-config flag and ignores every ANTIGRAVITY_* env
     # knob, so its MCP relay config and its settings can only be scoped through the

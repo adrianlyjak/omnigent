@@ -255,12 +255,19 @@ def _logged_rpc_ports(pid: int) -> list[int]:
                 return []
             lines = log.read(4096).splitlines()
         prefix = r"I\d{4} [\d:.]+\s+\d+ server\.go:\d+\] "
-        if not lines or not re.fullmatch(
-            prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
-        ):
-            return []
         ports = []
-        for line in lines[1:]:
+        started = False
+        for line in lines:
+            startup = re.fullmatch(
+                prefix + r"Starting language server process with pid (\d+)", line
+            )
+            if startup:
+                if started or int(startup[1]) != _namespace_pid(pid):
+                    return []
+                started = True
+                continue
+            if not started:
+                continue
             match = re.fullmatch(
                 prefix
                 + r"Language server listening on random port at (\d+) for (?:HTTPS \(gRPC\)|HTTP)",

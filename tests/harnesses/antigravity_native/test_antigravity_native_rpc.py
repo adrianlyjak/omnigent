@@ -101,6 +101,9 @@ def _write_launch_log(
     ],
     ids=["tls", "tls_with_lower_plain_http", "plain_http_only", "tls_and_plain_http_only"],
 )
+@pytest.mark.parametrize(
+    "preamble", ["", "I1216 08:00:00.000000 67 resolver.go:42] resolving host\n"]
+)
 def test_authenticated_discovery_without_socket_attribution(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -108,14 +111,16 @@ def test_authenticated_discovery_without_socket_attribution(
     executable: str,
     listeners: tuple[str, str],
     lower_plain_http_port: int | None,
+    preamble: str,
 ) -> None:
     args = authenticated_agy[102].cmdline()[1:]
     authenticated_agy[102].cmdline = lambda: [executable, *args]
     ports = {101: 52548, 102: 52550}
-    logs = {
-        pid: _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], listener)
-        for (pid, port), listener in zip(ports.items(), listeners, strict=True)
-    }
+    logs = {}
+    for (pid, port), listener in zip(ports.items(), listeners, strict=True):
+        path = _write_launch_log(tmp_path / str(pid), pid, port, authenticated_agy[pid], listener)
+        path.write_text(preamble + path.read_text())
+        logs[pid] = path
     if lower_plain_http_port is not None:
         with logs[101].open("a") as log:
             log.write(
@@ -218,7 +223,19 @@ def test_discovers_plain_http_only_language_server(
     assert rpc.discover_language_server_port(101) == port
 
 
-@pytest.mark.parametrize("invalid", ["wrong-pid", "stale", "dead", "shared", "symlink", "desktop"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "wrong-pid",
+        "foreign-startup",
+        "missing-startup",
+        "stale",
+        "dead",
+        "shared",
+        "symlink",
+        "desktop",
+    ],
+)
 def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -230,6 +247,14 @@ def test_launch_log_cannot_bind_stale_or_untrusted_ports(
     monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
     if invalid == "wrong-pid":
         path.write_text(path.read_text().replace("pid 101", "pid 999"))
+    elif invalid == "foreign-startup":
+        path.write_text(
+            "I0916 21:44:59.897510 67 server.go:1568] "
+            "Starting language server process with pid 999\n"
+            + path.read_text()
+        )
+    elif invalid == "missing-startup":
+        path.write_text(path.read_text().split("\n", 1)[1])
     elif invalid == "stale":
         process.create_time = lambda: path.stat().st_mtime + 1
     elif invalid == "dead":
