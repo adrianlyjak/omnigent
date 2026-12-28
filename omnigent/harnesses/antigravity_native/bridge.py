@@ -2161,13 +2161,18 @@ def _pane_before_typing(
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
+        lines = pane.splitlines()
+        if (
+            allow_redraw
+            and no_input_box == _NO_INPUT_BOX_BEFORE_TYPING
+            and not _agy_menu_on_screen(lines, _agy_prompt_box_bounds(lines), pasted=pasted)
+        ):
+            redrawn = _redraw_stale_agy_pane(bridge_dir, socket_path, tmux_target)
+            if redrawn is not None:
+                return redrawn
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
-            if allow_redraw:
-                redrawn = _redraw_stale_agy_pane(bridge_dir, socket_path, tmux_target)
-                if redrawn is not None:
-                    return redrawn
             no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
             f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
@@ -2177,18 +2182,19 @@ def _pane_before_typing(
 
 def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str) -> str | None:
     """
-    Nudge a stale agy pane via tmux resize-window (SIGWINCH, zero keys) so agy redraws.
+    Recover a scrolled or stale agy pane without typing any keys into agy.
 
-    After a narrow/mobile terminal resize, agy can leave transcript rows running directly
-    into ``? for shortcuts`` with its ruled input box off screen until another resize
-    triggers a repaint. Temporarily bumping the window height and restoring the original
-    dimensions and ``window-size`` policy sends ``SIGWINCH`` without typing any keys into
-    agy; every re-captured pane still goes through trust-menu and input-box checks.
+    First exits tmux copy-mode (``copy-mode -q``) when the pane is scrolled back, matching
+    ``claude_native``. If agy's input box is still off screen (for example after a narrow
+    or mobile terminal resize left the TUI stale, with or without ``? for shortcuts``),
+    temporarily bumps the window height via ``resize-window`` and restores the original
+    dimensions and ``window-size`` policy so ``SIGWINCH`` forces agy to repaint. Every
+    re-captured pane still goes through trust-menu and input-box checks.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: The redrawn pane once agy's input box is visible, or ``None`` if the nudge
+    :returns: The recovered pane once agy's input box is visible, or ``None`` if recovery
         could not run or the input box still did not appear before the timeout.
     """
     try:
@@ -2201,7 +2207,7 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
                 "-p",
                 "-t",
                 tmux_target,
-                "#{window_width} #{window_height} #{window-size}",
+                "#{window_width} #{window_height} #{window-size} #{pane_in_mode}",
                 ";",
                 "show-options",
                 "-w",
@@ -2216,8 +2222,12 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
             timeout=_TMUX_SEND_TIMEOUT_S,
         )
         lines = proc.stdout.splitlines()
-        width_s, height_s, policy = lines[0].split()
-        width, height = int(width_s), int(height_s)
+        parts = lines[0].split()
+        if len(parts) not in (3, 4):
+            return None
+        width, height = int(parts[0]), int(parts[1])
+        policy = parts[2]
+        in_mode = len(parts) == 4 and parts[3] == "1"
     except (subprocess.SubprocessError, OSError, ValueError, IndexError):
         return None
     if (
@@ -2227,6 +2237,21 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
         or policy not in {"manual", "latest", "largest", "smallest"}
     ):
         return None
+
+    if in_mode:
+        try:
+            _run_tmux(socket_path, "copy-mode", "-q", "-t", tmux_target)
+        except (OSError, RuntimeError):
+            _logger.warning("antigravity-native: failed to exit tmux copy-mode", exc_info=True)
+        else:
+            refreshed = _capture_pane(socket_path, tmux_target)
+            if refreshed is not None:
+                _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, refreshed)
+                if _agy_input_box_showing(refreshed):
+                    _logger.info(
+                        "antigravity-native: exited tmux copy-mode and recovered input box"
+                    )
+                    return refreshed
 
     restore_policy = (
         ("set-option", "-w", "-t", tmux_target, "window-size", policy)

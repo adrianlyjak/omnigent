@@ -1729,6 +1729,69 @@ def test_stale_screen_nudge_refuses_when_box_stays_hidden_or_reveals_draft(
     assert not any("paste-buffer" in cmd or "send-keys" in cmd for cmd in pane.typed)
 
 
+def test_copy_mode_scrolled_pane_exits_copy_mode_and_delivers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A pane scrolled up in tmux copy-mode exits copy-mode with zero keys and delivers."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    pane = _FakeAgyPane(
+        "  Two parts:\n  1. Old transcript text from earlier\n  (~/dev/experimental/.wor",
+        workspace="/work/repo",
+        reactions={
+            "copy-mode": _AGY_IDLE_COMPOSER_PANE,
+            "paste-buffer": _AGY_DRAFT_PANE,
+            "Enter": _AGY_RUNNING_PANE,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 latest 1\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert any(cmd[-4:] == ["copy-mode", "-q", "-t", "main"] for cmd in pane.typed)
+    assert not any("resize-window" in cmd for cmd in pane.typed)
+    assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["Enter"]
+
+
+def test_offscreen_footer_nudges_resize_and_delivers_mid_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A stale pane whose footer also scrolled off screen still triggers the resize nudge."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    running_composer = f"{'─' * 45}\n>\n{'─' * 45}\nesc to cancel"
+    running_draft = f"{'─' * 45}\n> hi\n{'─' * 45}\nesc to cancel"
+    pane = _FakeAgyPane(
+        "  Two parts:\n  1. Scrolled transcript with no footer at all\n  (~/dev/exp",
+        workspace="/work/repo",
+        reactions={
+            "resize-window": running_composer,
+            "paste-buffer": running_draft,
+            "M-m": running_composer,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 latest 0\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert sum(1 for cmd in pane.typed if "resize-window" in cmd) == 2
+    assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["M-m"]
+
+
 def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
