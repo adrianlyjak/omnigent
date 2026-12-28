@@ -832,6 +832,8 @@ def _fast_tmux_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_INTERVAL_S", 0.0)
     monkeypatch.setattr(_mod, "_VERIFY_RETRY_TIMEOUT_S", 5.0)
     monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_mod, "_STALE_REDRAW_SETTLE_S", 0.0)
+    monkeypatch.setattr(_mod, "_STALE_REDRAW_TIMEOUT_S", 0.05)
 
 
 def test_inject_user_message_via_tui_happy_path(
@@ -1617,6 +1619,114 @@ def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
+
+
+def test_stale_screen_auto_nudges_tmux_resize_and_delivers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """When agy's idle footer shows without an input box, a tmux resize nudge recovers it."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    stale_screen = (
+        "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
+        f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high"
+    )
+    pane = _FakeAgyPane(
+        stale_screen,
+        workspace="/work/repo",
+        reactions={
+            "resize-window": _AGY_IDLE_COMPOSER_PANE,
+            "paste-buffer": _AGY_DRAFT_PANE,
+            "Enter": _AGY_RUNNING_PANE,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 latest\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    resize_cmds = [cmd for cmd in pane.typed if "resize-window" in cmd]
+    assert len(resize_cmds) == 2
+    assert resize_cmds[0][-4:] == ["-x", "45", "-y", "41"]
+    assert resize_cmds[1][-10:] == [
+        "-x",
+        "45",
+        "-y",
+        "40",
+        ";",
+        "set-option",
+        "-wu",
+        "-t",
+        "main",
+        "window-size",
+    ]
+    assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["Enter"]
+
+
+def test_stale_screen_explicit_window_size_policy_is_restored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """An explicit window-size option is restored verbatim after the redraw nudge."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    pane = _FakeAgyPane(
+        "earlier answer\n\n? for shortcuts",
+        workspace="/work/repo",
+        reactions={
+            "resize-window": _AGY_IDLE_COMPOSER_PANE,
+            "paste-buffer": _AGY_DRAFT_PANE,
+            "Enter": _AGY_RUNNING_PANE,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 manual\nmanual\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    resize_cmds = [cmd for cmd in pane.typed if "resize-window" in cmd]
+    assert len(resize_cmds) == 2
+    assert "set-option" in resize_cmds[1]
+    assert "-w" in resize_cmds[1]
+    assert resize_cmds[1][-2:] == ["window-size", "manual"]
+
+
+def test_stale_screen_nudge_refuses_when_box_stays_hidden_or_reveals_draft(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A redraw nudge never types keys when the box stays hidden or reveals a leftover draft."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    pane = _FakeAgyPane("earlier answer\n\n? for shortcuts", workspace="/work/repo")
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 latest\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    with pytest.raises(AgyMessageNotSentError, match="input box is off screen"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+    assert not any("paste-buffer" in cmd or "send-keys" in cmd for cmd in pane.typed)
+
+    pane.typed.clear()
+    pane.reactions = {"resize-window": f"{'─' * 60}\n> unsent draft\n{'─' * 60}\n? for shortcuts"}
+    with pytest.raises(AgyMessageNotSentError, match="still holds an earlier draft"):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+    assert not any("paste-buffer" in cmd or "send-keys" in cmd for cmd in pane.typed)
 
 
 def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(

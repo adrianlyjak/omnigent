@@ -1777,6 +1777,12 @@ _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long agy's input box is re-read while agy may still be redrawing it: a draft it is
 # clearing before a paste, or a box a redraw hid after one.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
+# Pause between resize nudge and restore so agy receives SIGWINCH and repaints.
+_STALE_REDRAW_SETTLE_S = 0.15
+# How long to poll for agy's input box after a tmux resize nudge.
+_STALE_REDRAW_TIMEOUT_S = 2.0
+# Minimum tmux height to ensure during a stale-screen redraw nudge.
+_MIN_COMPOSER_HEIGHT = 24
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
@@ -2125,6 +2131,7 @@ def _pane_before_typing(
     no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
     pasted: str = "",
+    allow_redraw: bool = True,
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2141,6 +2148,8 @@ def _pane_before_typing(
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :param allow_redraw: Whether to nudge tmux via ``resize-window`` once when agy's
+        idle footer shows without an input box (stale screen after resize).
     :returns: The pane text, which does not show agy's trust menu.
     :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
         screen or a menu is drawn in or under it.
@@ -2155,11 +2164,129 @@ def _pane_before_typing(
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
+            if allow_redraw:
+                redrawn = _redraw_stale_agy_pane(bridge_dir, socket_path, tmux_target)
+                if redrawn is not None:
+                    return redrawn
             no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
             f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
         )
     return pane
+
+
+def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str) -> str | None:
+    """
+    Nudge a stale agy pane via tmux resize-window (SIGWINCH, zero keys) so agy redraws.
+
+    After a narrow/mobile terminal resize, agy can leave transcript rows running directly
+    into ``? for shortcuts`` with its ruled input box off screen until another resize
+    triggers a repaint. Temporarily bumping the window height and restoring the original
+    dimensions and ``window-size`` policy sends ``SIGWINCH`` without typing any keys into
+    agy; every re-captured pane still goes through trust-menu and input-box checks.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: The redrawn pane once agy's input box is visible, or ``None`` if the nudge
+        could not run or the input box still did not appear before the timeout.
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "display-message",
+                "-p",
+                "-t",
+                tmux_target,
+                "#{window_width} #{window_height} #{window-size}",
+                ";",
+                "show-options",
+                "-w",
+                "-v",
+                "-t",
+                tmux_target,
+                "window-size",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+        lines = proc.stdout.splitlines()
+        width_s, height_s, policy = lines[0].split()
+        width, height = int(width_s), int(height_s)
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return None
+    if (
+        proc.returncode != 0
+        or width <= 0
+        or height <= 0
+        or policy not in {"manual", "latest", "largest", "smallest"}
+    ):
+        return None
+
+    restore_policy = (
+        ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+        if len(lines) > 1
+        else ("set-option", "-wu", "-t", tmux_target, "window-size")
+    )
+    nudged_y = max(height + 1, _MIN_COMPOSER_HEIGHT)
+    restored_y = max(height, _MIN_COMPOSER_HEIGHT)
+    try:
+        _run_tmux(
+            socket_path,
+            "resize-window",
+            "-t",
+            tmux_target,
+            "-x",
+            str(width),
+            "-y",
+            str(nudged_y),
+        )
+        time.sleep(_STALE_REDRAW_SETTLE_S)
+    except (OSError, RuntimeError):
+        _logger.warning(
+            "antigravity-native: failed to nudge stale pane via tmux resize", exc_info=True
+        )
+        return None
+    finally:
+        try:
+            _run_tmux(
+                socket_path,
+                "resize-window",
+                "-t",
+                tmux_target,
+                "-x",
+                str(width),
+                "-y",
+                str(restored_y),
+                ";",
+                *restore_policy,
+            )
+        except (OSError, RuntimeError):
+            _logger.warning(
+                "antigravity-native: could not restore terminal size after redraw nudge",
+                exc_info=True,
+            )
+
+    deadline = time.monotonic() + _STALE_REDRAW_TIMEOUT_S
+    while True:
+        refreshed = _capture_pane(socket_path, tmux_target)
+        if refreshed is not None:
+            _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, refreshed)
+            if _agy_input_box_showing(refreshed):
+                _logger.info(
+                    "antigravity-native: nudged stale agy pane (%sx%s) and recovered input box",
+                    width,
+                    height,
+                )
+                return refreshed
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
 def _agy_idle_footer_without_input_box(pane: str) -> bool:
@@ -3295,7 +3422,7 @@ def _pane_with_empty_input_box(
                 f"resend. It shows: {_quote_draft_opening(draft_rows)}"
             )
         time.sleep(_TMUX_POLL_INTERVAL_S)
-        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target, allow_redraw=False)
 
 
 def _paste_draft(
