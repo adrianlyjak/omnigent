@@ -1768,6 +1768,47 @@ def test_stale_screen_nudge_refuses_when_box_stays_hidden_or_reveals_draft(
     assert not any("paste-buffer" in cmd or "send-keys" in cmd for cmd in pane.typed)
 
 
+def test_prompt_box_ignores_historical_transcript_turn_above_live_composer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A past user turn between rules is never misread as an unsent draft in the input box."""
+    mid_redraw_pane = (
+        f"{'─' * 42}\n"
+        "> [crew-board #48 from @coordinator]\n"
+        "  Wave 1 landed.\n"
+        "○ Thought for 32.8s (Reconciliation)\n"
+        "● Ran 2 commands (ctrl+o to expand)\n"
+        "  Wave 1 dossiers landed cleanly.\n"
+        f"{'─' * 45}\n"
+        ">\n"
+    )
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    captures = [mid_redraw_pane, mid_redraw_pane, _AGY_IDLE_COMPOSER_PANE]
+    pane = _FakeAgyPane(
+        mid_redraw_pane,
+        workspace="/work/repo",
+        reactions={
+            "paste-buffer": _AGY_DRAFT_PANE,
+            "Enter": _AGY_RUNNING_PANE,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 20 latest 0 1\n", stderr="")
+        if "capture-pane" in cmd and captures:
+            pane.screen = captures.pop(0)
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+    assert any("paste-buffer" in cmd for cmd in pane.typed)
+    assert any("Enter" in cmd for cmd in pane.typed)
+
+
 def test_copy_mode_scrolled_pane_exits_copy_mode_and_delivers(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

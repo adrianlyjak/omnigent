@@ -2310,6 +2310,23 @@ def _usable_agy_composer_pane(socket_path: str, tmux_target: str) -> Iterator[bo
         yield False
         return
     try:
+        # Wait for agy's SIGWINCH RerenderAll to settle before reading the composer.
+        # On long conversations RerenderAll takes ~0.7-1.5s; reading immediately can
+        # capture stale pre-resize scrollback at the old narrow width.
+        settle_deadline = time.monotonic() + _STALE_REDRAW_TIMEOUT_S
+        time.sleep(_STALE_REDRAW_SETTLE_S)
+        while time.monotonic() < settle_deadline:
+            pane = _capture_pane(socket_path, tmux_target)
+            if pane is None or _agy_trust_prompt_shown(pane):
+                break
+            lines = pane.splitlines()
+            box = _agy_prompt_box(lines)
+            if box is not None:
+                rule_len = lines[box[0]].strip().count(_AGY_SEPARATOR_CHAR)
+                draft = _agy_draft_candidate_lines("\n".join(lines[box[2] : box[1]]))
+                if not draft or rule_len > width:
+                    break
+            time.sleep(_TMUX_POLL_INTERVAL_S)
         yield True
     finally:
         try:
@@ -2726,11 +2743,20 @@ def _agy_composer_context_row(line: str) -> bool:
     )
 
 
+def _agy_transcript_step_row(line: str) -> bool:
+    """Return whether *line* is a rendered assistant/tool transcript row inside chat history."""
+    return line.lstrip().startswith(("○ ", "● "))
+
+
 def _agy_prompt_box(lines: list[str]) -> tuple[int, int, int] | None:
     """
     Find the bottom-most ruled box holding agy's ``>`` prompt.
 
     A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row.
+    Historical chat turns above the composer also begin with a separator rule and a
+    ``>`` user prompt line; reject any candidate span that contains rendered transcript
+    step bullets (``○ `` / ``● ``) or has another ``>`` prompt row drawn below its
+    bottom rule (the real composer when its bottom rule is off screen or mid-redraw).
 
     :param lines: Screen rows.
     :returns: The indexes of the top rule, the bottom rule and the box's first prompt,
@@ -2740,7 +2766,11 @@ def _agy_prompt_box(lines: list[str]) -> tuple[int, int, int] | None:
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
+        if any(_agy_prompt_row_at(lines, below) for below in range(bottom + 1, len(lines))):
+            continue
         filled = [row for row in range(top + 1, bottom) if lines[row].strip()]
+        if any(_agy_transcript_step_row(lines[row]) for row in filled):
+            continue
         for filled_index, row in enumerate(filled):
             earlier_rows = filled[:filled_index]
             opens_box = not earlier_rows or all(
