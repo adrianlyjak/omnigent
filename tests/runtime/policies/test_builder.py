@@ -146,6 +146,7 @@ _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
 _CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
 _CLAUDE = "claude-native"
 _CODEX = "codex-native"
+_ANTIGRAVITY = "antigravity-native"
 _CURSOR = "cursor-native"
 _DEVIN = "devin-native"
 _PI = "pi-native"
@@ -178,6 +179,8 @@ _PI = "pi-native"
         ),
         # An automatic mode: the harness's own reviewer decides, not a person.
         (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
+        (_ANTIGRAVITY, {}, [], True),
+        (_ANTIGRAVITY, {}, PERMISSION_LAUNCH_ARGS[_ANTIGRAVITY]["skip"], False),
         (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
         (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
         # Pi has no tool approval of its own, except in the ask mode Omnigent enforces.
@@ -241,9 +244,9 @@ def test_scheduled_task_review_follows_the_session_mode(
         assert names.pop() == "__ask_before_pi_bridged_changes"
     assert names == ["__ask_on_add_policy", scheduled]
     if reviewed:
-        # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
+        # Both reviews share a name; native Claude Code, Codex, and Antigravity skip it for a reminder.
         function = "ask_on_scheduled_task_change"
-        if harness in (_CLAUDE, _CODEX):
+        if harness in (_CLAUDE, _CODEX, _ANTIGRAVITY):
             function = "ask_on_scheduled_task_change_except_reminders"
         path = engine.policies[1].spec.function.path
         assert path == f"omnigent.policies.builtins.safety.{function}"

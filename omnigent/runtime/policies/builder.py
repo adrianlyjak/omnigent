@@ -135,7 +135,7 @@ _CHECK_SDK_SCHEDULED_TASK_CHANGE_SPEC = replace(
     _CHECK_SCHEDULED_TASK_CHANGE_SPEC, config={"require_sdk_preapproval": "true"}
 )
 
-# Native Claude Code and Codex run a valid reminder without the review, like their timers.
+# Native Claude Code, Codex, and Antigravity run a valid reminder without the review, like their timers.
 _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
     name=ASK_ON_SCHEDULED_TASK_CHANGE_POLICY,
     # Its callable allows every event but a tool call.
@@ -145,7 +145,7 @@ _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC = FunctionPolicySpec(
         arguments=None,
     ),
 )
-_UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native"})
+_UNREVIEWED_REMINDER_HARNESSES = frozenset({"claude-native", "codex-native", "antigravity-native"})
 
 # A Pi session in its ``ask`` mode asks before every Pi tool but a read, on its tool hook.
 ASK_BEFORE_PI_CHANGES_POLICY = "__ask_before_pi_changes"
