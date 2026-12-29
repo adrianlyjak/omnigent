@@ -859,7 +859,7 @@ def test_inject_user_message_via_tui_happy_path(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Record delivery calls; drive the simulated agy input box."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -923,7 +923,7 @@ def test_inject_user_message_via_tui_resends_enter_when_coalesced(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Activate the turn only on the second Enter."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -960,7 +960,7 @@ def test_inject_user_message_via_tui_accepts_changed_active_footer(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Idle until Enter; then a non-idle footer that is NOT the known marker."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -996,7 +996,7 @@ def test_inject_user_message_via_tui_status_line_pane_delivers_without_readiness
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Status-line footer throughout; the turn starts generating after Enter."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -1052,7 +1052,7 @@ def test_inject_user_message_via_tui_mid_turn_steers_with_one_alt_m(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """agy stays mid-turn, and the draft clears after the steer key."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -1087,7 +1087,7 @@ def test_inject_user_message_via_tui_mid_turn_falls_back_to_enter_without_alt_m(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """agy stays mid-turn; only Enter takes the draft out of the composer."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -1126,7 +1126,7 @@ def test_inject_user_message_via_tui_ignores_transcript_echo_after_submit(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """After Enter, keep the prompt only in transcript history."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -1626,7 +1626,7 @@ def test_stale_screen_auto_nudges_tmux_resize_and_delivers(
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
-    """When agy's idle footer shows without an input box, a tmux resize nudge recovers it."""
+    """Narrow attached 45x40 pane widens to 120x40 for delivery, then restores after submit."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     stale_screen = (
@@ -1645,7 +1645,7 @@ def test_stale_screen_auto_nudges_tmux_resize_and_delivers(
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
-            return SimpleNamespace(returncode=0, stdout="45 40 latest\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="45 40 latest 0 1\n", stderr="")
         return pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -1653,7 +1653,7 @@ def test_stale_screen_auto_nudges_tmux_resize_and_delivers(
 
     resize_cmds = [cmd for cmd in pane.typed if "resize-window" in cmd]
     assert len(resize_cmds) == 2
-    assert resize_cmds[0][-4:] == ["-x", "45", "-y", "41"]
+    assert resize_cmds[0][-4:] == ["-x", "120", "-y", "40"]
     assert resize_cmds[1][-10:] == [
         "-x",
         "45",
@@ -1666,7 +1666,46 @@ def test_stale_screen_auto_nudges_tmux_resize_and_delivers(
         "main",
         "window-size",
     ]
-    assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["Enter"]
+    # Restore happens strictly AFTER Enter, never mid-delivery.
+    ops = [
+        "resize" if "resize-window" in cmd else "enter" if "Enter" in cmd else "other"
+        for cmd in pane.typed
+    ]
+    assert ops.index("resize") < ops.index("enter") < len(ops) - 1 - ops[::-1].index("resize")
+
+
+def test_detached_narrow_pane_widens_and_restores_policy_without_shrinking_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """Detached narrow 45x40 pane widens to 120x40 and restores policy without re-shrinking."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    pane = _FakeAgyPane(
+        "  n │ e │ s │   │\n  2 │ n │ _ │   │",
+        workspace="/work/repo",
+        reactions={
+            "resize-window": _AGY_IDLE_COMPOSER_PANE,
+            "paste-buffer": _AGY_DRAFT_PANE,
+            "Enter": _AGY_RUNNING_PANE,
+        },
+    )
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="45 40 latest 0 0\n", stderr="")
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    resize_cmds = [cmd for cmd in pane.typed if "resize-window" in cmd]
+    assert len(resize_cmds) == 1
+    assert resize_cmds[0][-4:] == ["-x", "120", "-y", "40"]
+    assert any(
+        cmd[-5:] == ["set-option", "-wu", "-t", "main", "window-size"] for cmd in pane.typed
+    )
 
 
 def test_stale_screen_explicit_window_size_policy_is_restored(
@@ -1674,7 +1713,7 @@ def test_stale_screen_explicit_window_size_policy_is_restored(
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
-    """An explicit window-size option is restored verbatim after the redraw nudge."""
+    """An explicit window-size option is restored verbatim after delivery."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     pane = _FakeAgyPane(
@@ -1689,7 +1728,7 @@ def test_stale_screen_explicit_window_size_policy_is_restored(
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
-            return SimpleNamespace(returncode=0, stdout="45 40 manual\nmanual\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="45 40 manual 0 1\nmanual\n", stderr="")
         return pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -1714,7 +1753,7 @@ def test_stale_screen_nudge_refuses_when_box_stays_hidden_or_reveals_draft(
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
-            return SimpleNamespace(returncode=0, stdout="45 40 latest\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="120 40 latest 0 0\n", stderr="")
         return pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -1734,7 +1773,7 @@ def test_copy_mode_scrolled_pane_exits_copy_mode_and_delivers(
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
-    """A pane scrolled up in tmux copy-mode exits copy-mode with zero keys and delivers."""
+    """A wide pane scrolled up in tmux copy-mode exits copy-mode with zero keys and delivers."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     pane = _FakeAgyPane(
@@ -1749,7 +1788,7 @@ def test_copy_mode_scrolled_pane_exits_copy_mode_and_delivers(
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
-            return SimpleNamespace(returncode=0, stdout="45 40 latest 1\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="120 40 latest 1 0\n", stderr="")
         return pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -1760,16 +1799,47 @@ def test_copy_mode_scrolled_pane_exits_copy_mode_and_delivers(
     assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["Enter"]
 
 
+def test_transient_mid_redraw_blank_frame_is_ridden_out_without_failing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A brief blank redraw frame (footer only) clears on re-read without failing or resizing."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    pane = _FakeAgyPane(
+        "? for shortcuts            Gemini Neon · high",
+        workspace="/work/repo",
+        reactions={"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE},
+    )
+    reads = {"n": 0}
+
+    def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
+            return SimpleNamespace(returncode=0, stdout="120 40 latest 0 0\n", stderr="")
+        if "capture-pane" in cmd:
+            reads["n"] += 1
+            if reads["n"] == 3:
+                pane.screen = _AGY_IDLE_COMPOSER_PANE
+        return pane.run(cmd, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", _run)
+    inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+
+    assert not any("resize-window" in cmd for cmd in pane.typed)
+    assert [cmd[-1] for cmd in pane.typed if "send-keys" in cmd] == ["Enter"]
+
+
 def test_offscreen_footer_nudges_resize_and_delivers_mid_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     _fast_tmux_timeouts: None,
 ) -> None:
-    """A stale pane whose footer also scrolled off screen still triggers the resize nudge."""
+    """A narrow pane whose footer scrolled off screen widens for delivery and steers via M-m."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
-    running_composer = f"{'─' * 45}\n>\n{'─' * 45}\nesc to cancel"
-    running_draft = f"{'─' * 45}\n> hi\n{'─' * 45}\nesc to cancel"
+    running_composer = f"{'─' * 60}\n>\n{'─' * 60}\nesc to cancel"
+    running_draft = f"{'─' * 60}\n> hi\n{'─' * 60}\nesc to cancel"
     pane = _FakeAgyPane(
         "  Two parts:\n  1. Scrolled transcript with no footer at all\n  (~/dev/exp",
         workspace="/work/repo",
@@ -1782,7 +1852,7 @@ def test_offscreen_footer_nudges_resize_and_delivers_mid_turn(
 
     def _run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         if "display-message" in cmd and "#{window_width}" in " ".join(cmd):
-            return SimpleNamespace(returncode=0, stdout="45 40 latest 0\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="45 40 latest 0 1\n", stderr="")
         return pane.run(cmd, **kwargs)
 
     monkeypatch.setattr("subprocess.run", _run)
@@ -2425,7 +2495,7 @@ def test_inject_user_message_via_tui_submits_a_collapsed_paste(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """agy collapses the paste, then starts a turn on Enter."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             captures.append(tui["pane"])
@@ -2481,7 +2551,7 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Reject the first submit with the notice; start a turn on the second."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -2518,7 +2588,7 @@ def test_inject_user_message_via_tui_raises_when_account_verification_never_clea
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Every submit is answered with the verification notice."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -2954,7 +3024,7 @@ def test_inject_user_message_via_tui_does_not_redeliver_an_accepted_turn(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Start a turn while the previous attempt's notice is still rendered."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -2987,7 +3057,7 @@ def test_inject_user_message_via_tui_ignores_stale_notice_with_changed_active_fo
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Reject once, then accept while the stale notice remains visible."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -3212,7 +3282,7 @@ def test_inject_user_message_via_tui_delivers_short_message(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Idle, draft after paste, composer clears after Enter."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
@@ -3246,7 +3316,7 @@ def test_inject_user_message_via_tui_short_message_raises_when_not_submitted(
     def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Draft renders but never clears (Enter folded into the paste burst)."""
         del kwargs
-        if "has-session" in cmd:
+        if "has-session" in cmd or "display-message" in cmd:
             return SimpleNamespace(returncode=0, stdout="", stderr="")
         if "capture-pane" in cmd:
             return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")

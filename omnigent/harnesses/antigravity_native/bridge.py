@@ -1777,12 +1777,16 @@ _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long agy's input box is re-read while agy may still be redrawing it: a draft it is
 # clearing before a paste, or a box a redraw hid after one.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
-# Pause between resize nudge and restore so agy receives SIGWINCH and repaints.
-_STALE_REDRAW_SETTLE_S = 0.15
+# Pause after a tmux resize so agy finishes processing SIGWINCH and repaints.
+_STALE_REDRAW_SETTLE_S = 0.2
 # How long to poll for agy's input box after a tmux resize nudge.
 _STALE_REDRAW_TIMEOUT_S = 2.0
-# Minimum tmux height to ensure during a stale-screen redraw nudge.
+# Narrow/short phone panes (e.g. 45x40) wrap agy tables into 1-char columns and push its
+# composer off screen; widen to a stable desktop size for the duration of TUI delivery.
+_MIN_COMPOSER_WIDTH = 100
+_USABLE_COMPOSER_WIDTH = 120
 _MIN_COMPOSER_HEIGHT = 24
+_USABLE_COMPOSER_HEIGHT = 40
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
 # How much of a refused draft's first row its error quotes, cut at a word.
@@ -2162,14 +2166,31 @@ def _pane_before_typing(
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
     if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
         lines = pane.splitlines()
-        if (
-            allow_redraw
-            and no_input_box == _NO_INPUT_BOX_BEFORE_TYPING
-            and not _agy_menu_on_screen(lines, _agy_prompt_box_bounds(lines), pasted=pasted)
+        if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and not _agy_menu_on_screen(
+            lines, _agy_prompt_box_bounds(lines), pasted=pasted
         ):
-            redrawn = _redraw_stale_agy_pane(bridge_dir, socket_path, tmux_target)
-            if redrawn is not None:
-                return redrawn
+            # Ride out a single Bubble Tea / Ultraviolet mid-redraw frame before failing or
+            # nudging tmux (mirrors _pane_after_paste's redraw re-reads).
+            recheck_deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+            while time.monotonic() < recheck_deadline:
+                time.sleep(_TMUX_POLL_INTERVAL_S)
+                refreshed = _capture_pane(socket_path, tmux_target)
+                if refreshed is None:
+                    continue
+                _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, refreshed)
+                pane = refreshed
+                refreshed_lines = refreshed.splitlines()
+                if _agy_menu_on_screen(
+                    refreshed_lines, _agy_prompt_box_bounds(refreshed_lines), pasted=pasted
+                ):
+                    break
+                if _agy_input_box_showing(refreshed, pasted=pasted):
+                    return refreshed
+            else:
+                if allow_redraw:
+                    redrawn = _redraw_stale_agy_pane(bridge_dir, socket_path, tmux_target)
+                    if redrawn is not None:
+                        return redrawn
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
@@ -2180,23 +2201,10 @@ def _pane_before_typing(
     return pane
 
 
-def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str) -> str | None:
-    """
-    Recover a scrolled or stale agy pane without typing any keys into agy.
-
-    First exits tmux copy-mode (``copy-mode -q``) when the pane is scrolled back, matching
-    ``claude_native``. If agy's input box is still off screen (for example after a narrow
-    or mobile terminal resize left the TUI stale, with or without ``? for shortcuts``),
-    temporarily bumps the window height via ``resize-window`` and restores the original
-    dimensions and ``window-size`` policy so ``SIGWINCH`` forces agy to repaint. Every
-    re-captured pane still goes through trust-menu and input-box checks.
-
-    :param bridge_dir: Native Antigravity bridge directory.
-    :param socket_path: tmux server socket path.
-    :param tmux_target: tmux pane target.
-    :returns: The recovered pane once agy's input box is visible, or ``None`` if recovery
-        could not run or the input box still did not appear before the timeout.
-    """
+def _query_tmux_window(
+    socket_path: str, tmux_target: str
+) -> tuple[int, int, str, bool, int, bool] | None:
+    """Return ``(width, height, policy, in_mode, attached, explicit_policy)`` for *tmux_target*."""
     try:
         proc = subprocess.run(
             [
@@ -2207,7 +2215,8 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
                 "-p",
                 "-t",
                 tmux_target,
-                "#{window_width} #{window_height} #{window-size} #{pane_in_mode}",
+                "#{window_width} #{window_height} #{window-size} "
+                "#{pane_in_mode} #{session_attached}",
                 ";",
                 "show-options",
                 "-w",
@@ -2223,11 +2232,12 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
         )
         lines = proc.stdout.splitlines()
         parts = lines[0].split()
-        if len(parts) not in (3, 4):
+        if len(parts) not in (3, 4, 5):
             return None
         width, height = int(parts[0]), int(parts[1])
         policy = parts[2]
-        in_mode = len(parts) == 4 and parts[3] == "1"
+        in_mode = len(parts) >= 4 and parts[3] == "1"
+        attached = int(parts[4]) if len(parts) == 5 else 0
     except (subprocess.SubprocessError, OSError, ValueError, IndexError):
         return None
     if (
@@ -2237,7 +2247,105 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
         or policy not in {"manual", "latest", "largest", "smallest"}
     ):
         return None
+    return width, height, policy, in_mode, attached, len(lines) > 1
 
+
+@contextlib.contextmanager
+def _usable_agy_composer_pane(socket_path: str, tmux_target: str) -> Iterator[bool]:
+    """
+    Give agy a wide, non-scrolled pane for the full duration of TUI delivery.
+
+    Exits tmux copy-mode when scrolled back and temporarily widens narrow/short panes
+    (such as 45x40 mobile panes where agy wraps tables into 1-char columns and pushes its
+    composer off screen) to 120x40 until delivery finishes, avoiding mid-delivery SIGWINCH
+    races. Attached clients are restored to their prior dimensions and ``window-size``
+    policy in ``finally``; detached panes restore ``window-size`` policy while staying wide
+    so agy stops corrupting its background layout until a client attaches.
+    """
+    info = _query_tmux_window(socket_path, tmux_target)
+    if info is None:
+        yield False
+        return
+    width, height, policy, in_mode, attached, explicit_policy = info
+    if in_mode:
+        try:
+            _run_tmux(socket_path, "copy-mode", "-q", "-t", tmux_target)
+            _logger.info("antigravity-native: exited tmux copy-mode before delivery")
+        except (OSError, RuntimeError):
+            _logger.warning("antigravity-native: failed to exit tmux copy-mode", exc_info=True)
+    if width >= _MIN_COMPOSER_WIDTH and height >= _MIN_COMPOSER_HEIGHT:
+        yield False
+        return
+
+    target_x = max(width, _USABLE_COMPOSER_WIDTH)
+    target_y = max(height, _USABLE_COMPOSER_HEIGHT)
+    restore_policy = (
+        ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+        if explicit_policy
+        else ("set-option", "-wu", "-t", tmux_target, "window-size")
+    )
+    try:
+        _run_tmux(
+            socket_path,
+            "resize-window",
+            "-t",
+            tmux_target,
+            "-x",
+            str(target_x),
+            "-y",
+            str(target_y),
+        )
+        _logger.info(
+            "antigravity-native: widened narrow agy pane (%sx%s -> %sx%s, attached=%s)",
+            width,
+            height,
+            target_x,
+            target_y,
+            attached,
+        )
+    except (OSError, RuntimeError):
+        _logger.warning(
+            "antigravity-native: failed to widen narrow pane for delivery", exc_info=True
+        )
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            if attached > 0:
+                _run_tmux(
+                    socket_path,
+                    "resize-window",
+                    "-t",
+                    tmux_target,
+                    "-x",
+                    str(width),
+                    "-y",
+                    str(height),
+                    ";",
+                    *restore_policy,
+                )
+            else:
+                _run_tmux(socket_path, *restore_policy)
+        except (OSError, RuntimeError):
+            _logger.warning(
+                "antigravity-native: could not restore terminal size after delivery",
+                exc_info=True,
+            )
+
+
+def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str) -> str | None:
+    """
+    Nudge an already-wide stale agy pane via tmux resize-window (SIGWINCH, zero keys).
+
+    Waits for both the bump and restore SIGWINCH repaints to settle and requires two
+    consecutive reads showing the input box so callers never receive a pre-restore frame.
+    """
+    info = _query_tmux_window(socket_path, tmux_target)
+    if info is None:
+        return None
+    width, height, policy, in_mode, _attached, explicit_policy = info
     if in_mode:
         try:
             _run_tmux(socket_path, "copy-mode", "-q", "-t", tmux_target)
@@ -2255,7 +2363,7 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
 
     restore_policy = (
         ("set-option", "-w", "-t", tmux_target, "window-size", policy)
-        if len(lines) > 1
+        if explicit_policy
         else ("set-option", "-wu", "-t", tmux_target, "window-size")
     )
     nudged_y = max(height + 1, _MIN_COMPOSER_HEIGHT)
@@ -2297,18 +2405,24 @@ def _redraw_stale_agy_pane(bridge_dir: Path, socket_path: str, tmux_target: str)
                 exc_info=True,
             )
 
+    time.sleep(_STALE_REDRAW_SETTLE_S)
     deadline = time.monotonic() + _STALE_REDRAW_TIMEOUT_S
+    confirming = False
     while True:
         refreshed = _capture_pane(socket_path, tmux_target)
         if refreshed is not None:
             _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, refreshed)
             if _agy_input_box_showing(refreshed):
-                _logger.info(
-                    "antigravity-native: nudged stale agy pane (%sx%s) and recovered input box",
-                    width,
-                    height,
-                )
-                return refreshed
+                if confirming:
+                    _logger.info(
+                        "antigravity-native: nudged stale agy pane (%sx%s) and recovered box",
+                        width,
+                        height,
+                    )
+                    return refreshed
+                confirming = True
+            else:
+                confirming = False
         if time.monotonic() >= deadline:
             return None
         time.sleep(_TMUX_POLL_INTERVAL_S)
@@ -3603,39 +3717,43 @@ def inject_user_message_via_tui(
             raise RuntimeError(
                 "the agy terminal is no longer running (the TUI exited); restart the session"
             )
-        _wait_for_agy_prompt_ready(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            timeout_s=max(0.0, deadline - time.monotonic()),
-        )
-    # Deliver, then re-deliver for as long as agy keeps answering with its
-    # account-verification notice (see ``_account_verification_rejected``). The
-    # happy path costs one extra pane capture: a started turn is detected on the
-    # first poll and returns immediately.
-    retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
-    submitted = False
-    while True:
-        try:
-            _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
-        except AgyMessageNotSentError as exc:
-            if not submitted:
-                raise
-            # agy took an earlier submit while verifying and may have recorded it.
-            raise RuntimeError(str(exc)) from exc
-        submitted = True
-        if not _account_verification_rejected(socket_path, tmux_target):
-            return
-        if time.monotonic() >= retry_deadline:
-            raise RuntimeError(
-                "agy is still verifying the Antigravity account and rejected the message "
-                f"for {_VERIFY_RETRY_TIMEOUT_S:.0f}s; the turn was not started"
+    with _usable_agy_composer_pane(socket_path, tmux_target) as resized:
+        with _before_submit():
+            if resized:
+                time.sleep(_STALE_REDRAW_SETTLE_S)
+            _wait_for_agy_prompt_ready(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                timeout_s=max(0.0, deadline - time.monotonic()),
             )
-        _logger.info(
-            "agy rejected the turn while verifying the account; re-delivering in %.0fs",
-            _VERIFY_RETRY_INTERVAL_S,
-        )
-        time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        # Deliver, then re-deliver for as long as agy keeps answering with its
+        # account-verification notice (see ``_account_verification_rejected``). The
+        # happy path costs one extra pane capture: a started turn is detected on the
+        # first poll and returns immediately.
+        retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
+        submitted = False
+        while True:
+            try:
+                _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
+            except AgyMessageNotSentError as exc:
+                if not submitted:
+                    raise
+                # agy took an earlier submit while verifying and may have recorded it.
+                raise RuntimeError(str(exc)) from exc
+            submitted = True
+            if not _account_verification_rejected(socket_path, tmux_target):
+                return
+            if time.monotonic() >= retry_deadline:
+                raise RuntimeError(
+                    "agy is still verifying the Antigravity account and rejected the message "
+                    f"for {_VERIFY_RETRY_TIMEOUT_S:.0f}s; the turn was not started"
+                )
+            _logger.info(
+                "agy rejected the turn while verifying the account; re-delivering in %.0fs",
+                _VERIFY_RETRY_INTERVAL_S,
+            )
+            time.sleep(_VERIFY_RETRY_INTERVAL_S)
 
 
 def send_interaction_keys_via_tui(
